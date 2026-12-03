@@ -6,6 +6,7 @@ const { spawnSync } = require("node:child_process");
 
 if (process.platform === "darwin") {
   try {
+    require("./build-screen-video.cjs").buildScreenVideo();
     const project = fs.realpathSync(path.join(__dirname, ".."));
     const plist = path.join(
       project,
@@ -27,7 +28,7 @@ if (process.platform === "darwin") {
       NSMicrophoneUsageDescription:
         "Ghst uses your selected audio input to transcribe speech with your permission.",
       NSScreenCaptureUsageDescription:
-        "Ghst requests screen capture to access system audio through the display media API.",
+        "Ghst captures the selected display for Screen coding and uses screen capture for system audio, with your permission.",
     };
     const command = (instruction) => {
       const result = spawnSync(

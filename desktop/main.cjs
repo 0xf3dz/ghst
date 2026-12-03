@@ -4,6 +4,7 @@ const path = require("node:path");
 const fs = require("node:fs");
 const { pathToFileURL } = require("node:url");
 const { ZoomAudio } = require("./zoom-audio.cjs");
+const { createScreenControls } = require("./screen-controls.cjs");
 const {
   app,
   BrowserWindow,
@@ -33,6 +34,14 @@ let startup;
 const zoomAudio = new ZoomAudio((channel, value) => {
   if (mainWindow && !mainWindow.isDestroyed() && isTrustedContents(mainWindow.webContents))
     mainWindow.webContents.send(channel, value);
+});
+const screenControls = createScreenControls({
+  app, ipcMain, screen, userDataPath, requireTrustedContents,
+  getWindow: () => mainWindow,
+  send: (channel, value) => {
+    if (mainWindow && !mainWindow.isDestroyed() && isTrustedContents(mainWindow.webContents))
+      mainWindow.webContents.send(channel, value);
+  },
 });
 
 function isLocalURL(value) {
@@ -357,6 +366,7 @@ function installPermissions(desktopSession) {
 
 async function launch() {
   loadDisguise();
+  screenControls.load();
   const { startServer } = await import(
     pathToFileURL(path.join(__dirname, "..", "server.js")).href
   );
@@ -388,6 +398,7 @@ async function launch() {
   installPermissions(desktopSession);
   installCaptureHandler(desktopSession);
   installWindowControls();
+  screenControls.install();
   const settingsResponse = await fetch(new URL("/api/state", url));
   if (!settingsResponse.ok)
     throw new Error("The local server did not return the saved settings.");
@@ -412,8 +423,7 @@ async function launch() {
     opacity: initialOpacity,
     transparent: false,
     backgroundColor: "#18191e",
-    titleBarStyle: "hiddenInset",
-    ...(process.platform === "darwin" ? { trafficLightPosition: { x: 16, y: 16 } } : {}),
+    titleBarStyle: "default",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       session: desktopSession,
@@ -439,7 +449,11 @@ async function launch() {
   contents.on("will-redirect", restrictNavigation);
   contents.on("will-attach-webview", (event) => event.preventDefault());
   contents.on("content-bounds-updated", (event) => event.preventDefault());
+  contents.on("did-start-navigation", (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) void screenControls.stop();
+  });
   contents.on("render-process-gone", (_event, details) => {
+    void screenControls.stop();
     if (!quitting) {
       dialog.showErrorBox(
         "Application window stopped",
@@ -450,6 +464,7 @@ async function launch() {
   });
   mainWindow.on("closed", () => {
     void zoomAudio.stop();
+    void screenControls.stop();
     mainWindow = null;
   });
   await mainWindow.loadURL(url.href);
@@ -478,6 +493,7 @@ app.on("before-quit", (event) => {
   void (async () => {
     await startup;
     await zoomAudio.stop();
+    await screenControls.stop();
     try {
       await closeServer();
     } catch (error) {

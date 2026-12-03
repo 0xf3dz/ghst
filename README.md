@@ -12,8 +12,8 @@ The app icon uses an enlarged white ghost on a solid black background, derived f
 - Microphone or virtual loopback input as a second audio source.
 - Speech transcription through the OpenAI API or a local whisper.cpp server.
 - Live OpenAI streaming that writes partial words while you speak.
-- Answers through omp accounts, the OpenAI API, Ollama, or an experimental custom HTTP connection.
-- Local PDF text extraction, with the omp agent reading the extracted pages.
+- Answers through omp accounts, the OpenAI API, DeepSeek API, Ollama, or an experimental custom HTTP connection.
+- Local PDF text extraction and complete prepared reference text for every answer connection.
 - A local reference library for the saved conversation.
 - Answers that cite the reference filename and verified PDF page.
 - Full Markdown skill instructions in each answer request.
@@ -22,19 +22,23 @@ The app icon uses an enlarged white ghost on a solid black background, derived f
 - A compact view and a translucent desktop window that stays on top.
 - Two main panels, with Settings beside the answer model menu.
 - A single-row question field, with reference files and a `+` upload button below it.
+- Automatic Python 3 solutions from a selected display, with a separate code display and saved solution history.
 
 The interface follows the reference-library, transcript, and answer workflow of [Natively](https://github.com/Natively-AI-assistant/natively-cluely-ai-assistant). This application contains an independent implementation. It does not include Natively code, branding, or a hidden window.
 
 ## Requirements
 
 - Node.js 22.12 or later.
-- An answer connection. Use an installed `omp` with a supported account, an OpenAI API key, or an Ollama server.
+- An answer connection. Use an installed `omp` with a supported account, an OpenAI API key, a DeepSeek API key, or an Ollama server.
 - A transcription connection. Use an OpenAI API key with API credit or a local whisper.cpp server.
 - macOS 14.2 or later for native system audio capture. Windows supports Electron loopback capture. Linux requires a virtual loopback or monitor input.
 - Xcode Command Line Tools with the macOS 15 SDK or later to build the Zoom audio helper. The packaged app includes this helper.
+- macOS 13 or later, two separate displays, and a vision-capable answer connection for Screen coding.
 - A searchable thesis PDF. Image-only PDFs require optical character recognition (OCR) before upload.
 
 The default answer connection uses your ChatGPT plan's Codex allowance through `omp`. If the subscription fails, Ghst reports the failure. It does not repeat a persistent agent action through another provider. A usage limit or a retry delay longer than 15 seconds stops the answer and shows the reason, because the runtime would otherwise wait hours. Select another answer connection in Settings. OpenAI transcription and direct API answers incur API charges.
+
+DeepSeek API answers use a separate key and model. In Settings, select `DeepSeek API`, enter your DeepSeek key, and choose `deepseek-flash` or `deepseek-v4-pro`. Use it as a fallback answer connection when your OpenAI usage is exhausted.
 
 ## Start the application
 
@@ -67,6 +71,10 @@ dist/Ghst-darwin-arm64/Ghst.app
 
 On an Intel host, the output directory ends with `darwin-x64`. The build uses the host architecture. This local app has no Developer ID signature or notarization. Do not use this command to prepare a public release.
 
+To move the macOS window, drag anywhere in the native title bar outside the window buttons.
+The native title bar stays separate from the page, including after audio capture stops.
+The workspace controls remain clickable.
+
 ## Configure the application
 
 1. In your terminal, run `omp login openai-codex` and complete the browser sign-in.
@@ -75,9 +83,9 @@ On an Intel host, the output directory ends with `darwin-x64`. The build uses th
 4. Select `OpenAI API` as the transcription provider and enter your API key.
 5. Select the `gpt-live-transcribe` model. This model writes words while you speak. If necessary, enter a language code such as `en` or `pt`.
 6. Save the settings.
-7. Select `+` below the question field and attach your PDF.
-8. Attach your Markdown skill files.
-9. Select an audio source.
+7. Select `+` below the question field and attach your PDFs.
+8. Attach your Markdown instruction files.
+9. Wait for `References ready`, then select an audio source.
 10. Select `Listen` below `Live transcript`.
 
 For another answer connection or local transcription, use the connection instructions below. Answers and transcription use separate provider settings.
@@ -91,7 +99,192 @@ The `skills/` directory includes two optional files:
 
 The application applies each attached Markdown file as instructions. Attach only files that you trust. To replace a reference, remove its old copy and attach the new file.
 
-The context library belongs to the saved conversation. The interface has no session tabs or session management controls. Existing saved conversations remain on disk. The application uses the first saved conversation.
+Each app launch clears the active transcript and answer history and starts a fresh agent conversation.
+Ghst keeps your settings, API keys, attached reference files, and screen solutions.
+Earlier agent workspaces remain on disk, but Ghst does not resume their conversations after a restart.
+The interface has no session tabs or session management controls.
+
+### Prepared interview references
+
+Attach your resume PDF and job description PDF, plus a trusted Markdown file with your interview instructions.
+Ghst extracts PDF text once during upload and prepares the complete reference text before it reports `References ready`.
+Markdown files supply instructions; PDF text supplies evidence.
+No model request, summary, embeddings, or vector database is necessary for this preparation.
+
+Each answer receives the complete prepared PDF text, with original filenames and page numbers.
+The agent does not need to read files before each answer.
+Ghst keeps this reference context separate from recent conversation history and supplies it again after native compaction.
+For direct connections, the unchanged reference text precedes conversation history, which permits provider prompt caching where available.
+Caching depends on the provider and model; Ghst does not guarantee a cache hit.
+
+Listen and manual questions remain unavailable while Ghst prepares a reference change.
+Queued automatic answers wait until preparation ends.
+Remove an old document before you attach its replacement.
+Ghst updates the prepared reference set after each successful upload or removal and restores it on app launch.
+Removal changes future reference context; earlier answers remain in conversation history until you quit.
+
+Complete reference text uses the selected model's input capacity.
+Choose a model that supports the combined references and conversation.
+Ghst does not silently shorten PDF evidence to fit a model.
+
+### Log folder
+
+Ghst appends records to the `log/` folder in this repository.
+The packaged app uses the same folder while it stays under `dist/`.
+Set `GHST_LOG_DIR` to use another folder.
+Outside the repository, Ghst uses `~/.thesis-assistant/logs`.
+
+| File or folder | Records |
+| --- | --- |
+| `requests.jsonl` | Questions, complete model input, actual direct-provider request bodies and endpoints, and agent commands |
+| `responses.jsonl` | Raw direct-provider response chunks, complete answer text, usage, errors, and partial or cancelled responses |
+| `transcript.jsonl` | Transcript segments, submitted questions, audio metadata, and speech-stream failures |
+| `events.jsonl` | Application events, browser errors, settings changes, document changes, and conversation snapshots before each launch reset |
+| `artifacts/` | Captured PCM audio, uploaded WAV audio, reference uploads, and screen JPEG input |
+| `omp/<runtime ID>/` | Actual provider input, response metadata, complete native agent events, and native conversation history |
+
+Each JSON record has a timestamp and a `runId`.
+Related requests and responses share an ID.
+Realtime audio records identify the stream and byte offsets.
+PCM files contain 24 kHz, mono, signed 16-bit little-endian audio.
+WAV files keep their original format.
+
+The native omp response hook supplies HTTP metadata, not raw response bytes.
+Ghst records complete native message events and history separately.
+The records identify their source layer.
+
+Keep the log folder private. It contains interview text and captured audio.
+Ghst removes configured API keys and recognized authentication fields from JSON records.
+The folder uses mode `0700`; files use mode `0600`.
+Git ignores `log/`, and the application package excludes it.
+
+The files remain after a launch clears the active conversation.
+Ghst does not rotate or automatically delete them.
+Complete reference text repeats in model requests, so disk use increases with each answer.
+If a write fails, Ghst reports the failure on standard error and continues the answer.
+The test suite uses temporary log folders.
+
+
+## Screen coding on macOS
+
+Screen coding uses the selected answer connection. A vision-capable model is required for each connection:
+
+| Answer connection | Screen coding model |
+| --- | --- |
+| DeepSeek API | `deepseek-flash` (uses your DeepSeek key) |
+| OpenAI API | The selected OpenAI answer model, such as `gpt-4.1` |
+| ChatGPT, Claude, Gemini, or Groq through omp | The selected image-capable subscription model |
+
+The feature always produces Python 3 code. Select the connection in Conversation settings; no separate key is needed.
+
+### Initial setup
+
+Keep private windows off the capture display. Ghst sends selected images of that entire display to your model provider.
+
+1. In Conversation settings, select your answer connection. For screen coding, use a vision-capable connection: DeepSeek API, OpenAI API, or an image-capable omp subscription.
+2. Open `Screen coding` and select `Setup`.
+3. Set `Capture display` to the display with the problem.
+4. Set `Code display` to the other display.
+5. Enable `Start automatically on launch`.
+6. Select `Save` to save the displays and start capture.
+7. Grant macOS Screen & System Audio Recording permission if requested.
+8. If macOS requires a restart, quit and reopen Ghst.
+
+On later launches, Ghst moves its window to the saved code display and starts capture automatically.
+It does not request approval for each problem.
+Show the complete problem, its constraints, examples, and required interface on the capture display.
+Ghst does not scroll the source or collect requirements from hidden pages.
+
+### Capture and solutions
+
+The native ScreenCaptureKit video stream supplies up to one frame per second.
+Ghst sends selected JPEG frames to the model, rather than a continuous video feed.
+Frames preserve their aspect ratio within 3840 × 2160 pixels and a 6 MiB image limit.
+Local text recognition and image comparison detect changes before model analysis.
+
+The status bar shows the current screen coding state:
+
+| Status message | Meaning |
+| --- | --- |
+| `Waiting for a stable problem…` | Idle. No request is sent yet. The screen is still changing or settling. |
+| `Reading problem…` | A stable frame is being sent, and the model is reading it. |
+| `Waiting for a readable problem…` | The model returned `complete:false`. It found the frame unreadable, incomplete, or non-coding. |
+| `Watching` | The problem is solved, or a saved solution is reused. |
+
+The model reads the full-resolution frame. Ghst does not downscale the image before the model.
+Zooming out to show the complete problem can make the text too small to read.
+The model then returns `complete:false`, which shows `Waiting for a readable problem…`.
+Ghst re-checks a fresh frame every 30 seconds while that message shows.
+
+The model recognizes a complete problem before it generates code.
+Solutions use Python that suits a technical interview and the problem constraints.
+Required function and class interfaces remain unchanged.
+Imports are prohibited, including imports from the Python standard library.
+Built-ins such as `sum`, `min`, `max`, and `sorted` are available.
+Comprehensions, generator expressions, helper functions, and recursion are permitted when appropriate.
+Ghst checks Python syntax and rejects imports and dynamic code execution before it saves a solution.
+
+Problem identity excludes mutable editor code and timers.
+Ghst reuses a saved solution only when it follows the current solution style.
+Each new solution appears automatically in the code view.
+Select a history entry to read an earlier solution, or select `Latest` for the current solution.
+The code font adjusts from 10 to 14 pixels when you resize the window.
+Long lines wrap without a horizontal scrollbar.
+Long solutions and test reports have separate vertical scrollbars.
+Each saved conversation retains up to 100 screen solutions.
+Earlier-style solutions remain on disk but do not appear in the current history.
+Ghst replaces each earlier-style solution when it recognizes that problem again.
+
+The screen worker has no file, execution, or browser tools.
+It does not use your reference documents, Markdown skills, or thesis conversation.
+Ghst does not enter, paste, or submit generated code in the assessment.
+
+Ghst writes a screen coding debug log to `screen.log.jsonl` in the data directory.
+Each line is one JSON object for an analyzed frame: the model and connection, the recognition and solution results, test counts, timing, and any error.
+The log rotates when it exceeds 4 MiB, keeping the most recent entries.
+A log write never fails a screen request.
+
+### Executed cases
+
+The model supplies five to eight distinct, representative cases for each solution.
+Ghst executes each case in a separate Python 3.11 WebAssembly interpreter before it saves the solution.
+The test panel shows every case with its input, expected output, actual output, and result.
+Results include passes, failures, errors, and timeouts.
+These cases are not exhaustive.
+The model supplies the expected outputs, not an external judge.
+Function results use exact comparison after JSON conversion.
+Standard-input problems use exact text comparison, including whitespace.
+
+The runtime supports functions, class methods, and standard-input programs.
+Fixtures can construct linked lists or trees.
+The runtime supplies common Python type annotations, such as `List` and `Optional`, without imports in the solution.
+It converts JSON-compatible results, tuples, linked lists, and binary trees for comparison.
+Unsupported results produce an explicit error.
+
+The app includes the Python runtime and does not require a host Python installation.
+The interpreter uses a virtual filesystem without access to host files, host environment variables, or the network.
+Each case has a 256 MiB WebAssembly memory limit.
+Combined standard output and error output have a 32 KiB limit.
+Execution has a three-second limit after a separate 15-second startup limit.
+Cancellation terminates the active interpreter.
+
+### Stop and privacy
+
+Select `Stop / off` to stop capture and disable automatic capture on the next launch.
+Use `Setup` to enable it again.
+If a saved display disconnects, capture stops without selecting another display.
+Authentication, model access, and macOS capture permission must remain available.
+
+Ghst keeps captured images and local recognition text in memory.
+It saves solution code and recognized problem metadata with the conversation, but does not save captured images.
+It also saves the test inputs, expected outputs, actual outputs, and results.
+Your model provider's data policies apply to transmitted images.
+The desktop profile stores the display preferences in `screen-settings.json`.
+
+Capture uses ScreenCaptureKit without screenshot keyboard shortcuts.
+A live check captured the same display concurrently with Chrome screen sharing.
+This mechanism does not guarantee that another application cannot detect screen capture.
+
 
 ## ChatGPT connection through omp
 
@@ -103,9 +296,14 @@ Run `omp login openai-codex` in your terminal to connect your account. Ghst does
 
 The settings panel separates answers from transcription. Local Whisper transcription does not require an API key.
 
-Ghst runs one persistent omp agent for the saved conversation. The agent reads the complete extracted PDF text from `references/` and the Markdown skill text from `skills/`, together with the current instructions. Its native conversation persists across questions and application restarts. The workspace also holds `files/` for working files. The application does not open a second interactive omp window.
+Ghst runs one omp agent for the current conversation.
+The host supplies complete prepared PDF evidence and Markdown instructions before every answer.
+The native conversation continues across questions until you quit; a new launch starts a fresh conversation.
+The isolated workspace retains reference files for optional inspection and a `files/` directory for work files.
+The application does not open a second interactive omp window.
 
-PDF references require an omp answer connection. The OpenAI API, Ollama, and custom connections have no file tools, so Ghst rejects an answer that would need a PDF rather than sending a partial PDF excerpt.
+All answer connections receive the complete prepared PDF text, including OpenAI API, DeepSeek API, Ollama, and custom connections.
+Direct connections do not need file tools to use these references.
 
 Ghst disables ambient context files, LSP, prewalk, memory, and automatic model fallback inside the runtime.
 
@@ -115,7 +313,11 @@ Questions and automatic transcript answers use the same saved conversation and r
 
 Ghst enables native automatic compaction, including maintenance during a turn. It prefers Snapcompact, then tries the native fallback methods when necessary. Snapcompact requires an image-capable model. The runtime decides when the conversation needs compaction; it does not compact after every transcript.
 
-You do not need manual compaction or tool controls. Reference reads stay inside the session workspace and do not require approval. File changes and unexpected interactive requests still require your response. `Cancel answer` stops the current turn and retains the saved conversation.
+You do not need manual compaction or tool controls.
+The host restores the complete current reference text for every turn, independent of earlier file reads or compaction.
+Optional reference reads stay inside the session workspace and do not require approval.
+File changes and unexpected interactive requests still require your response.
+`Cancel answer` stops the current turn and retains the saved conversation.
 
 Ghst does not permit model tools to access files outside the session workspace. Execution, subagent, and browser tools remain unavailable. Old saved trusted-mode preferences do not enable unrestricted access.
 
@@ -189,13 +391,13 @@ Open `http://127.0.0.1:3210`. A browser can capture only the audio sources that 
 - Enable `Auto-answer` to answer each complete speech segment from the selected source.
 - Read the citation in an answer, such as `(Thesis.pdf, p. 5)`, to check the source page in your PDF.
 - Select an answer model beside the Answer assistant title. API choices use API credits.
-- Continue the saved conversation to ask follow-up questions after the defense.
+- Ask follow-up questions before you quit. A new app launch clears the transcript and answers.
 
 Auto-answer is off by default. It processes speech segments, not speaker identities or confirmed jury questions. Pauses can divide a question into multiple segments. All speech from the selected source counts. For more control, keep auto-answer off and edit the question before you send it.
 
 The audio processor detects speech energy and waits approximately 1.15 seconds after a pause. It also divides continuous speech at approximately 22 seconds. For OpenAI transcription, the processor resamples each packet to 24 kHz mono PCM16 and streams it over a local WebSocket while you speak. The `gpt-live-transcribe` model writes partial words into the transcript area before the segment ends. A commit closes the segment, and the completed text enters Live transcript. Local Whisper keeps the complete WAV path. The application stops capture if the stream cannot keep up and reports the problem.
 
-The main window contains only the Answer assistant and Live transcript panels. Settings sits to the right of the answer model menu.
+The Conversation view contains the Answer assistant and Live transcript panels. Settings sits to the right of the answer model menu.
 
 Open Settings to use `Keep window on top` or `Compact view`. These controls apply immediately without `Save settings`. The pin button requires desktop mode.
 
@@ -221,16 +423,20 @@ The app saves the name across restarts. Disable the eye button and save to resto
 | ----------------------- | --------------------------------------------------------------- |
 | PDF upload              | 100 MiB per file; eight files per request                       |
 | PDF extraction          | 10,000 pages and 50 million extracted characters per file       |
-| PDF evidence            | The agent reads relevant extracted pages directly                |
+| PDF evidence            | Complete extracted text in every answer context; no silent truncation |
 | Markdown skill          | 32,000 characters per file; 64,000 characters across all skills |
 | Audio stream            | 24 kHz mono PCM16; three concurrent streams; local Whisper WAV at most 24 MiB and 120 seconds |
 | API and local answer history | Up to twelve previous messages within 24,000 characters for OpenAI API, Ollama, and custom requests |
 | Transcript context      | Most recent 12,000 characters                                   |
-| Conversation            | One active saved conversation; previous saved data remains on disk |
+| Conversation            | One active conversation; transcript and answers clear on app launch |
 
-Ghst extracts PDF text page by page and writes it to the agent workspace with `Page N` markers. The agent locates terms with `grep`, then reads the relevant pages with `read`. The original PDF stays on your device and Ghst sends no PDF file to a provider.
+Ghst extracts PDF text page by page and prepares a cached reference section for the conversation.
+Each answer receives the complete text with its original filename and physical PDF page number.
+The original PDF stays on your device; the selected answer provider receives its extracted text.
+Image-only PDFs require local optical character recognition before upload.
 
-The application does not use lexical search, embeddings, or a vector database. Document access is a per-conversation map of extracted documents.
+The application does not use embeddings or a vector database.
+Preparation occurs after upload, removal, and app launch, rather than through repeated model file reads.
 
 Extraction can lose image-only content, equations rendered as images, and text in charts. Read the cited page before you repeat a claim.
 
@@ -253,8 +459,7 @@ The application sends data to the selected connections:
 | Connection | Data sent |
 | ---------- | --------- |
 | OpenAI transcription or the configured Whisper endpoint | Live PCM speech frames, segment commits, and transcription options |
-| Selected answer provider or endpoint | Your question, recent transcript context, conversation history, and attached Markdown skills |
-| omp answer provider | Extracted PDF pages that the agent reads from the session workspace |
+| Selected answer provider or endpoint | Your question, recent transcript context, conversation history, complete extracted PDF text, and attached Markdown instructions |
 
 Ollama and Whisper process data locally only when you configure services on your device. A remote service receives the data sent to its URL.
 
@@ -272,7 +477,11 @@ Run the regression suite:
 npm test
 ```
 
-The suite covers PDF upload, extraction limits, per-session reference isolation, reference removal, agent workspace synchronization, live speech stream setup and refusal, and complete WAV validation. It also checks that OpenAI API, Ollama, and custom connections reject PDF references before a provider request.
+The suite covers PDF upload, extraction limits, per-session reference isolation, reference removal, and complete prepared context across restart.
+Direct-provider checks verify full PDF evidence in OpenAI, DeepSeek, Ollama, and custom requests.
+Native-agent checks verify reference updates across turns, replacement, removal, and compaction lifecycle events.
+Speech checks cover stream setup and refusal, plus complete WAV validation.
+Logging checks cover per-stream JSON Lines order, file modes, secret redaction, write-failure isolation, and the recorded question, request, response, and transcript of a real server answer.
 The agent checks cover isolated tool ownership, redirected session directories, RPC frame limits, dialog responses, persistent history, and reference synchronization. They also cover automatic maintenance, consecutive transcript answers, and separate native sessions. Subscription checks cover provider separation, incomplete streams, cancellation, timeouts, and process cleanup.
 
 Local integration checks exercised a generated 180-page PDF, reference persistence after restart, Markdown export, protected key storage, and cross-origin rejection. Browser checks exercised streamed answers, automatic answers, a synthetic audio input through the AudioWorklet/WAV path, and the pending-transcript session guard. These checks used a local OpenAI protocol fixture, not real model inference.

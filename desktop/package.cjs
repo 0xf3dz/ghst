@@ -9,6 +9,7 @@ const path = require("node:path");
     );
   }
   require("./build-zoom-audio.cjs").buildZoomAudio();
+  require("./build-screen-video.cjs").buildScreenVideo();
   const { packager } = await import("@electron/packager");
   const project = path.join(__dirname, "..");
   const applications = await packager({
@@ -29,11 +30,12 @@ const path = require("node:path");
       NSMicrophoneUsageDescription:
         "Ghst uses your selected audio input to transcribe speech with your permission.",
       NSScreenCaptureUsageDescription:
-        "Ghst requests screen capture to access system audio through the display media API.",
+        "Ghst captures the selected display for Screen coding and uses screen capture for system audio, with your permission.",
     },
     ignore: [
       /^\/(?!package\.json$|server\.js$|lib(?:\/|$)|public(?:\/|$)|desktop(?:\/|$)|node_modules(?:\/|$)|LICENSE(?:\.[^/]*)?$|NOTICE(?:\.[^/]*)?$)/,
       /^\/desktop\/(?:package|prepare-macos)\.cjs$/,
+      /^\/node_modules\/@runno\/sandbox\/dist\/langs\/(?!python-3\.11\.3\.(?:wasm|tar\.gz)$)/,
       /\.test\.js$/,
     ],
   });

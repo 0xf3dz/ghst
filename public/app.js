@@ -1,5 +1,7 @@
+import { createScreenWorkspace } from "./screen.js";
+
 const $ = (selector) => document.querySelector(selector);
-document.body.classList.toggle("desktop-mac", window.desktop?.platform === "darwin");
+const screenWorkspace = createScreenWorkspace();
 let state,
   currentId,
   answering = false,
@@ -12,6 +14,7 @@ let transcriptionQueue = Promise.resolve(),
   pendingWrites = 0,
   startingAudio = false,
   answerQueue = Promise.resolve(),
+  referencePreparation = Promise.resolve(),
   toastTimer;
 const audioBusy = () =>
   capture || startingAudio || queuedAudio > 0 || pendingWrites > 0;
@@ -24,8 +27,25 @@ const ompProviders = {
   groq: { label: "Groq credentials", prefix: "groq" },
 };
 const defaultApiModels = ["gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano", "gpt-4o", "gpt-4o-mini"];
+const defaultDeepseekModels = ["deepseek-flash", "deepseek-v4-pro"];
 let modelCatalog;
 let activeAnswer = null;
+
+function clientEvent(event, data = {}) {
+  const body = JSON.stringify({ event, sessionId: currentId, ...data });
+  const queued = navigator.sendBeacon?.("/api/log", new Blob([body], { type: "application/json" }));
+  if (!queued) fetch("/api/log", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body, keepalive: true,
+  }).catch(() => {});
+}
+window.addEventListener("error", event => clientEvent("error", {
+  message: event.message, filename: event.filename, line: event.lineno, stack: event.error?.stack,
+}));
+window.addEventListener("unhandledrejection", event => clientEvent("unhandledrejection", {
+  message: String(event.reason?.message ?? event.reason), stack: event.reason?.stack,
+}));
+window.addEventListener("pagehide", () => clientEvent("page.closed"));
+clientEvent("page.open");
 const agentText = (value) => typeof value === "string" ? value : JSON.stringify(value, null, 2) ?? "";
 async function agentCommand(id, command, args = {}) {
   const result = await post(`/api/sessions/${id}/agent/command`, { command, ...args });
@@ -161,7 +181,7 @@ $("#cancel-answer").onclick = async () => {
 };
 async function loadModelCatalog() {
   try { modelCatalog = await api("/api/models"); }
-  catch { modelCatalog = { subscriptionModels: [], apiModels: defaultApiModels, ollamaModels: [] }; }
+  catch { modelCatalog = { subscriptionModels: [], apiModels: defaultApiModels, deepseekModels: defaultDeepseekModels, ollamaModels: [] }; }
   $("#answer-models").replaceChildren(...[...(modelCatalog.apiModels || defaultApiModels), ...(modelCatalog.ollamaModels || []).map(model => `ollama:${model}`)].map(model => new Option(model, model)));
   $("#subscription-models").replaceChildren(...(modelCatalog.subscriptionModels || []).map(model => new Option(model, model)));
 }
@@ -176,6 +196,7 @@ function renderModelPicker() {
   }
   const localModels = (modelCatalog?.ollamaModels || []).map(model => model.replace(/^ollama:/, ""));
   groups.push(["openai", "OpenAI API", modelCatalog?.apiModels || defaultApiModels, settings.answerProvider === "openai" ? settings.answerModel : ""]);
+  groups.push(["deepseek", "DeepSeek API", modelCatalog?.deepseekModels || defaultDeepseekModels, settings.answerProvider === "deepseek" ? settings.deepseekModel : ""]);
   groups.push(["ollama", "Ollama local", localModels, settings.answerProvider === "ollama" ? settings.answerModel : ""]);
   if (settings.answerProvider === "custom")
     groups.push(["custom", "Custom cURL — experimental", [], settings.answerModel]);
@@ -198,15 +219,17 @@ $("#answer-model-picker").onchange = async (event) => {
   if (answering || uploading || audioBusy()) { renderModelPicker(); return notify("Wait for active requests before you change the model."); }
   const [answerProvider, ...parts] = event.target.value.split(":");
   const model = parts.join(":");
+  const field = ompProviders[answerProvider] ? "subscriptionModel" : answerProvider === "deepseek" ? "deepseekModel" : "answerModel";
   event.target.disabled = true;
   try {
-    await post("/api/settings", { answerProvider, [ompProviders[answerProvider] ? "subscriptionModel" : "answerModel"]: model });
+    await post("/api/settings", { answerProvider, [field]: model });
     await refresh();
     notify("Answer model selected.");
   } catch (error) { notify(error.message); renderModelPicker(); }
 };
 $("#close-citation").onclick = () => $("#citation-dialog").close();
 function notify(message) {
+  clientEvent("notice", { message });
   $("#toast").textContent = message;
   $("#toast").hidden = false;
   clearTimeout(toastTimer);
@@ -245,6 +268,7 @@ function element(tag, className, text) {
 }
 async function refresh() {
   state = await api("/api/state");
+  screenWorkspace.updateSession(state.sessions[0]);
   await applyOpacity(state.settings.opacity);
   await loadModelCatalog();
   currentId = session().id;
@@ -255,10 +279,15 @@ function render() {
   renderMessages();
   renderTranscript();
   renderModelPicker();
-  const documents = sessionDocuments();
-  $("#context-label").textContent = documents.length
-    ? `${documents.length} reference${documents.length === 1 ? "" : "s"} attached`
-    : "No references attached";
+  renderReferenceStatus();
+}
+function renderReferenceStatus() {
+  const count = sessionDocuments().length;
+  $("#context-label").textContent = uploading
+    ? "Preparing references…"
+    : count
+      ? `References ready · ${count} file${count === 1 ? "" : "s"}`
+      : "No references attached";
 }
 function renderLibrary() {
   $("#documents").replaceChildren();
@@ -283,8 +312,9 @@ function renderLibrary() {
         return notify("Wait for the current request to finish.");
       if (!confirm(`Remove ${doc.name} from the context library?`)) return;
       try {
-        await api(`/api/sessions/${doc.sessionId}/documents/${doc.id}`, { method: "DELETE" });
-        await refresh();
+        await prepareReferences(() =>
+          api(`/api/sessions/${doc.sessionId}/documents/${doc.id}`, { method: "DELETE" }),
+        );
         $("#upload-files").focus();
       } catch (error) {
         notify(error.message);
@@ -394,7 +424,32 @@ function renderTranscript() {
   }
   $("#transcript").scrollTop = $("#transcript").scrollHeight;
 }
+async function prepareReferences(operation) {
+  uploading = true;
+  let release;
+  referencePreparation = new Promise(resolve => { release = resolve; });
+  renderReferenceStatus();
+  $("#upload-files").disabled = true;
+  $("#files").disabled = true;
+  $("#ask").disabled = true;
+  $("#listen").disabled = !capture;
+  renderModelPicker();
+  try {
+    await operation();
+    await refresh();
+  } finally {
+    uploading = false;
+    $("#upload-files").disabled = false;
+    $("#files").disabled = false;
+    $("#ask").disabled = answering;
+    $("#listen").disabled = startingAudio;
+    renderReferenceStatus();
+    renderModelPicker();
+    release();
+  }
+}
 async function upload(files) {
+  if (!state || !currentId) return notify("Wait until the workspace is ready.");
   if (uploading || answering)
     return notify("Wait for the current request to finish.");
   if (!files.length) return;
@@ -407,23 +462,15 @@ async function upload(files) {
       return notify("Each file must be 100 MB or less.");
     form.append("files", file);
   }
-  uploading = true;
-  $("#upload-label").textContent = "Reading and indexing references…";
-  $("#upload-files").disabled = true;
-  $("#files").disabled = true;
   try {
-    await api(`/api/sessions/${ownerId}/documents`, { method: "POST", body: form });
-    await refresh();
+    await prepareReferences(() =>
+      api(`/api/sessions/${ownerId}/documents`, { method: "POST", body: form }),
+    );
     notify("References are ready.");
   } catch (error) {
     notify(error.message);
   } finally {
-    uploading = false;
-    $("#upload-label").textContent = "";
-    $("#upload-files").disabled = false;
-    $("#files").disabled = false;
     $("#files").value = "";
-    renderModelPicker();
   }
 }
 $("#files").onchange = (event) => upload([...event.target.files]);
@@ -475,6 +522,8 @@ async function openSettings() {
   const secrets = await api("/api/key");
   $("#api-key").type = "password";
   $("#api-key").value = secrets.apiKey;
+  $("#deepseek-api-key").type = "password";
+  $("#deepseek-api-key").value = secrets.deepseekApiKey;
   $("#custom-curl").value = secrets.customCurl;
   $("#ollama-url").value = settings.ollamaUrl;
   $("#transcribe-url").value = settings.transcribeUrl;
@@ -485,6 +534,7 @@ async function openSettings() {
   subscriptionPreview = state.subscription;
   renderProviderSettings();
   $("#answer-model").value = settings.answerModel;
+  $("#deepseek-model").value = settings.deepseekModel;
   $("#transcribe-model").value = settings.transcribeModel;
   $("#language").value = settings.language;
   renderTranscriptionSettings();
@@ -498,7 +548,9 @@ function renderProviderSettings() {
   const details = ompProviders[$("#answer-provider").value];
   $("#subscription-settings").hidden = !details;
   $("#custom-settings").hidden = $("#answer-provider").value !== "custom";
+  $("#deepseek-settings").hidden = $("#answer-provider").value !== "deepseek";
   $("#subscription-model").required = Boolean(details);
+  $("#answer-model").required = $("#answer-provider").value !== "deepseek";
   $("#omp-login-command").textContent = details ? `omp login ${details.prefix}` : "";
   const status = subscriptionPreview;
   $("#subscription-status").textContent =
@@ -528,6 +580,12 @@ $("#toggle-key").onclick = () => {
   $("#api-key").type = reveal ? "text" : "password";
   $("#toggle-key").setAttribute("aria-label", reveal ? "Hide key" : "Show key");
   $("#toggle-key").setAttribute("aria-pressed", String(reveal));
+};
+$("#toggle-deepseek-key").onclick = () => {
+  const reveal = $("#deepseek-api-key").type === "password";
+  $("#deepseek-api-key").type = reveal ? "text" : "password";
+  $("#toggle-deepseek-key").setAttribute("aria-label", reveal ? "Hide key" : "Show key");
+  $("#toggle-deepseek-key").setAttribute("aria-pressed", String(reveal));
 };
 $("#check-subscription").onclick = async () => {
   $("#check-subscription").disabled = true;
@@ -576,8 +634,11 @@ $("#settings-form").onsubmit = async (event) => {
   if (ompProviders[settings.answerProvider])
     settings.subscriptionModel = $("#subscription-model").value.trim();
   settings.answerModel = $("#answer-model").value;
+  if (settings.answerProvider === "deepseek")
+    settings.deepseekModel = $("#deepseek-model").value;
   if ($("#custom-curl").value.trim()) settings.customCurl = $("#custom-curl").value.trim();
   if ($("#api-key").value.trim()) settings.apiKey = $("#api-key").value.trim();
+  if ($("#deepseek-api-key").value.trim()) settings.deepseekApiKey = $("#deepseek-api-key").value.trim();
   try {
     await post("/api/settings", settings);
     if (disguiseAvailable) {
@@ -592,6 +653,7 @@ $("#settings-form").onsubmit = async (event) => {
     await refresh();
     $("#settings-dialog").close();
     $("#api-key").value = "";
+    $("#deepseek-api-key").value = "";
     notify("Settings saved.");
   } catch (error) {
     notify(error.message);
@@ -600,10 +662,16 @@ $("#settings-form").onsubmit = async (event) => {
   }
 };
 function enqueueAnswer(question, id = currentId) {
+  clientEvent("answer.queued", { question, sessionId: id, autoAnswer: $("#auto-answer").checked });
   question = question.trim();
   if (!question) return;
   if (state.settings.answerProvider === "openai" && !state.configured) {
     notify("Add an OpenAI API key in settings first.");
+    openSettings();
+    return;
+  }
+  if (state.settings.answerProvider === "deepseek" && !state.deepseekConfigured) {
+    notify("Add a DeepSeek API key in settings first.");
     openSettings();
     return;
   }
@@ -613,6 +681,7 @@ function enqueueAnswer(question, id = currentId) {
     .catch((error) => notify(error.message));
 }
 async function answer(question, id, answerProvider) {
+  await referencePreparation;
   if (id !== currentId) return;
   answering = true;
   $("#answer-activity").hidden = false;
@@ -710,7 +779,7 @@ async function answer(question, id, answerProvider) {
 $("#question-form").onsubmit = (event) => {
   event.preventDefault();
   const text = $("#question").value.trim();
-  if (!text || answering || !state) return;
+  if (!text || answering || uploading || !state) return;
   $("#question").value = "";
   enqueueAnswer(text);
 };
@@ -1074,6 +1143,10 @@ function flushAudio(target) {
   submitWav(chunks, target.context.sampleRate, target.id);
 }
 function activateCapture(target) {
+  clientEvent("audio.started", {
+    sessionId: target.id, source: $("#audio-source").value, device: $("#audio-device").value,
+    provider: state.settings.transcribeProvider, autoAnswer: $("#auto-answer").checked,
+  });
   $("#listen").textContent = "Stop";
   $("#listen").classList.add("recording");
   $("#live-label").textContent = "LIVE";
@@ -1127,6 +1200,7 @@ async function startZoomCapture() {
   }
 }
 async function startCapture() {
+  if (uploading) return notify("Wait until the references are ready.");
   if (state.settings.transcribeProvider !== "local" && !state.configured) {
     notify("Add an OpenAI API key before you start transcription.");
     openSettings();
@@ -1222,6 +1296,7 @@ async function startCapture() {
 function stopCapture() {
   const target = capture;
   if (!target) return;
+  clientEvent("audio.stopped", { sessionId: target.id });
   capture = null;
   target.stopRequested = true;
   clearInterval(target.timer);

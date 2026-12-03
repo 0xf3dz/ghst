@@ -1,10 +1,11 @@
 import { PersistentOmp } from "./lib/omp-agent.js";
+import { ScreenAgent, SCREEN_BODY_LIMIT } from "./lib/screen-agent.js";
 import { validateConnectionSettings, localModels, localTranscribe } from "./lib/connections.js";
 import express from "express";
 import multer from "multer";
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
-import { chmod, rm } from "node:fs/promises";
+import { chmod, readFile, rm } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Store, HttpError, boundedText } from "./lib/store.js";
@@ -13,8 +14,11 @@ import { Subscription } from "./lib/subscription.js";
 import { answerClient, answerEvents } from "./lib/answers.js";
 import {
   ANSWER_MODELS,
+  DEEPSEEK_MODELS,
   answerMessages,
   clientFor,
+  deepseekClientFor,
+  deepseekModelError,
   modelError,
 } from "./lib/openai.js";
 import {
@@ -23,6 +27,7 @@ import {
   RealtimeTranscription,
 } from "./lib/realtime.js";
 import { WebSocketServer } from "ws";
+import { configureLogs, defaultLogDirectory, logs, registerSecrets } from "./lib/log.js";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const asyncRoute = (handler) => (req, res, next) =>
@@ -95,6 +100,16 @@ function settingsUpdate(body) {
       400,
       "The API key must be a single value with no spaces, up to 512 characters.",
     );
+  if (
+    body.deepseekApiKey !== undefined &&
+    (typeof body.deepseekApiKey !== "string" ||
+      body.deepseekApiKey.trim().length > 512 ||
+      /[\u0000-\u0020\u007f]/.test(body.deepseekApiKey.trim()))
+  )
+    throw new HttpError(
+      400,
+      "The DeepSeek API key must be a single value with no spaces, up to 512 characters.",
+    );
   return update;
 }
 
@@ -161,13 +176,30 @@ export async function startServer({
   store = new Store(),
   subscription = new Subscription(),
   createClient = clientFor,
+  createDeepseekClient = deepseekClientFor,
   createRealtime = (options) => new RealtimeTranscription(options),
   agentRuntime,
+  screenRuntime,
+  logsDirectory,
 } = {}) {
   port = Number(port);
   if (!Number.isInteger(port) || port < 0 || port > 65535)
     throw new Error("PORT must be an integer from 0 to 65535.");
+  const logDirectory =
+    logsDirectory === undefined ? defaultLogDirectory() : logsDirectory;
+  configureLogs(logDirectory);
+  if (logs.enabled) {
+    try {
+      const previous = JSON.parse(await readFile(store.path, "utf8"));
+      registerSecrets(previous.apiKey, previous.deepseekApiKey, process.env.OPENAI_API_KEY, process.env.DEEPSEEK_API_KEY);
+      await logs.record("events", { event: "state.before_launch", state: previous });
+    } catch (error) {
+      if (error.code !== "ENOENT")
+        await logs.record("events", { event: "state.archive_error", error });
+    }
+  }
   await store.init();
+  registerSecrets(store.key(), store.deepseekKey());
   if (
     store.state.settings.transcribeProvider === "openai" &&
     !REALTIME_MODELS.has(store.state.settings.transcribeModel)
@@ -177,8 +209,10 @@ export async function startServer({
     });
   const documents = await new Documents(store).init();
   agentRuntime ||= new PersistentOmp({ store, documents });
+  screenRuntime ||= new ScreenAgent({ store, subscription, createClient, createDeepseekClient });
   const answering = new Map();
   const transcriptions = new Set();
+  const activeTasks = new Set();
   const app = express();
   app.disable("x-powered-by");
   app.use((req, res, next) => {
@@ -207,12 +241,58 @@ export async function startServer({
         .json({ error: "Cross-site requests are not allowed." });
     next();
   });
-  app.use(express.json({ limit: "128kb", strict: true }));
+  const ordinaryJSON = express.json({ limit: "128kb", strict: true });
+  const screenJSON = express.json({ limit: SCREEN_BODY_LIMIT, strict: true });
+  app.use((req, res, next) => {
+    req.screenFrame = req.method === "POST" && /^\/api\/sessions\/[^/]+\/screen\/frame\/?$/.test(req.path);
+    return (req.screenFrame ? screenJSON : ordinaryJSON)(req, res, next);
+  });
+  app.use((req, res, next) => {
+    if (!req.path.startsWith("/api/")) return next();
+    req.logId = randomUUID();
+    const context = { httpId: req.logId, method: req.method, path: req.path };
+    registerSecrets(req.body?.apiKey, req.body?.deepseekApiKey);
+    logs.record("events", {
+      event: "http.request",
+      ...context,
+      body: req.screenFrame ? { sequence: req.body?.sequence, image: "[see screen artifacts]" } : req.body,
+    });
+    const json = res.json;
+    res.json = function (body) {
+      logs.record("events", { event: "http.response", ...context, status: res.statusCode, body });
+      return json.call(this, body);
+    };
+    res.once("close", () => {
+      logs.record("events", { event: "http.closed", ...context, status: res.statusCode, completed: res.writableEnded });
+    });
+    next();
+  });
   app.use("/api/sessions/:sessionId", (req, _res, next) => {
     if (req.params.sessionId !== store.state.sessions[0].id)
       return next(new HttpError(404, "Conversation not found."));
     next();
   });
+
+  app.post("/api/log", requireJSON, asyncRoute(async (req, res) => {
+    const event = boundedText(req.body.event, "Log event", 128);
+    await logs.record("events", { ...req.body, event: `client.${event}`, httpId: req.logId });
+    res.status(204).end();
+  }));
+
+  app.post("/api/sessions/:id/screen/frame", requireJSON, asyncRoute(async (req, res) => {
+    const controller = new AbortController();
+    const abort = () => { if (!res.writableEnded) controller.abort(); };
+    req.once("aborted", abort);
+    res.once("close", abort);
+    if (req.aborted || res.destroyed) controller.abort();
+    try {
+      const result = await screenRuntime.analyze({ sessionId: req.params.id, body: req.body, signal: controller.signal });
+      if (!controller.signal.aborted && !res.destroyed) res.json(result);
+    } finally {
+      req.off("aborted", abort);
+      res.off("close", abort);
+    }
+  }));
 
   const disk = multer.diskStorage({
     destination: (_req, _file, callback) =>
@@ -274,6 +354,7 @@ export async function startServer({
       res.json({
         subscriptionModels: [...subscriptionModels],
         apiModels: [...ANSWER_MODELS],
+        deepseekModels: [...DEEPSEEK_MODELS],
         ollamaModels: await localModels(store.state.settings).catch(() => []),
       });
     }),
@@ -314,21 +395,52 @@ export async function startServer({
       await store.update((state) => {
         Object.assign(state.settings, update);
         if (req.body.apiKey?.trim()) state.apiKey = req.body.apiKey.trim();
+        if (req.body.deepseekApiKey?.trim()) state.deepseekApiKey = req.body.deepseekApiKey.trim();
       });
       const state = store.publicState();
+      logs.record("events", {
+        event: "settings.update",
+        changed: Object.keys(update),
+        provider: state.settings.answerProvider,
+        model:
+          state.settings.answerProvider === "deepseek"
+            ? state.settings.deepseekModel
+            : state.settings.answerModel,
+        apiKeyUpdated: Boolean(req.body.apiKey?.trim()),
+        deepseekApiKeyUpdated: Boolean(req.body.deepseekApiKey?.trim()),
+      });
       res.json({ configured: state.configured, settings: state.settings });
     }),
   );
   app.get("/api/key", (_req, res) => {
     res.set("Cache-Control", "no-store");
-    res.json({ apiKey: store.key(), customCurl: store.state.settings.customCurl || "" });
+    res.json({ apiKey: store.key(), deepseekApiKey: store.deepseekKey(), customCurl: store.state.settings.customCurl || "" });
   });
   app.post(
     "/api/sessions/:sessionId/documents",
     referencesUpload,
     asyncRoute(async (req, res) => {
       try {
+        const artifacts = [];
+        if (logs.enabled) {
+          for (const file of req.files || []) {
+            const artifact = await logs.save(`${randomUUID()}${extname(file.originalname)}`, await readFile(file.path));
+            artifacts.push({ name: file.originalname, artifact });
+          }
+          await logs.record("events", { event: "documents.input", sessionId: req.params.sessionId, artifacts });
+        }
         const added = await documents.add(req.files || [], req.params.sessionId);
+        logs.record("events", {
+          event: "documents.add",
+          sessionId: req.params.sessionId,
+          documents: (added || []).map((item) => ({
+            id: item.id,
+            name: item.name,
+            type: item.type,
+            pages: item.pages,
+            characters: item.characters,
+          })),
+        });
         res.status(201).json({ documents: added });
       } finally {
         await cleanupUpload(req);
@@ -339,6 +451,11 @@ export async function startServer({
     "/api/sessions/:sessionId/documents/:id",
     asyncRoute(async (req, res) => {
       await documents.remove(req.params.id, req.params.sessionId);
+      logs.record("events", {
+        event: "documents.remove",
+        sessionId: req.params.sessionId,
+        id: req.params.id,
+      });
       res.json({ ok: true });
     }),
   );
@@ -381,9 +498,15 @@ export async function startServer({
         session.transcript.push(item);
         return item;
       });
-      res
-        .status(201)
-        .json({ id: entry.id, text: entry.text, time: entry.time });
+      await logs.record("transcript", {
+        event: "transcript",
+        sessionId: req.params.id,
+        id: entry.id,
+        requestId: operationId ?? null,
+        time: entry.time,
+        text: entry.text,
+      });
+      res.status(201).json({ id: entry.id, text: entry.text, time: entry.time });
     }),
   );
   app.get("/api/sessions/:id/export", (req, res, next) => {
@@ -430,20 +553,61 @@ export async function startServer({
         );
       const controller = new AbortController();
       transcriptions.add(controller);
+      let finishTask;
+      const done = new Promise(resolve => { finishTask = resolve; });
+      activeTasks.add(done);
       res.on("close", () => {
         if (!res.writableEnded) controller.abort();
       });
       try {
         await chmod(req.file.path, 0o600);
-        const text = await localTranscribe({
-          settings: req.transcriptionSettings,
-          path: req.file.path,
-          signal: controller.signal,
+        const startedAt = Date.now();
+        const settings = req.transcriptionSettings;
+        const context = { id: req.logId, sessionId: store.state.sessions[0]?.id };
+        const artifact = logs.enabled ? await logs.save(`${req.logId}.wav`, await readFile(req.file.path)) : null;
+        logs.record("requests", {
+          event: "transcription.request",
+          transport: "local-whisper",
+          ...context,
+          artifact,
+          endpoint: `${settings.transcribeUrl || "http://127.0.0.1:8080"}/inference`,
+          model: settings.transcribeModel,
+          language: settings.language || null,
+          bytes: req.file.size,
+        });
+        let text;
+        try {
+          text = await localTranscribe({
+            settings,
+            path: req.file.path,
+            signal: controller.signal,
+            logContext: context,
+          });
+        } catch (error) {
+          logs.record("responses", {
+            event: "transcription.response",
+            transport: "local-whisper",
+            ...context,
+            ok: false,
+            durationMs: Date.now() - startedAt,
+            error: error?.message ?? String(error),
+          });
+          throw error;
+        }
+        logs.record("responses", {
+          event: "transcription.response",
+          transport: "local-whisper",
+          ...context,
+          ok: true,
+          durationMs: Date.now() - startedAt,
+          text,
         });
         if (!res.destroyed) res.json({ text });
       } finally {
         transcriptions.delete(controller);
         await cleanupUpload(req);
+        activeTasks.delete(done);
+        finishTask();
       }
     }),
   );
@@ -506,8 +670,18 @@ export async function startServer({
           return res.end();
         }
       }
+      logs.record("transcript", {
+        event: "question",
+        sessionId,
+        requestId: operationId ?? null,
+        provider: store.state.settings.answerProvider,
+        text: question,
+      });
       const controller = new AbortController();
       answering.set(sessionId, controller);
+      let finishTask;
+      const done = new Promise(resolve => { finishTask = resolve; });
+      activeTasks.add(done);
       res.on("close", () => {
         if (!res.writableEnded) controller.abort();
       });
@@ -521,13 +695,13 @@ export async function startServer({
             409,
             "The answer connection changed. Send this question again with the selected connection.",
           );
-        if (!["chatgpt", "claude", "gemini", "groq"].includes(settings.answerProvider))
-          for (const document of documents.forSession(sessionId).values())
-            if (document.type === "pdf")
-              throw new HttpError(409, "PDF references require an omp answer connection. Select ChatGPT, Claude, Gemini, or Groq in Settings.");
+        const makeClient =
+          settings.answerProvider === "deepseek"
+            ? () => createDeepseekClient(store)
+            : () => createClient(store);
         let client;
-        if (settings.answerProvider === "openai") {
-          client = answerClient(settings, () => createClient(store));
+        if (["openai", "deepseek"].includes(settings.answerProvider)) {
+          client = answerClient(settings, makeClient);
         } else if (["chatgpt", "claude", "gemini", "groq"].includes(settings.answerProvider)) {
           validateSubscriptionModel(settings.subscriptionModel);
         } else if (!["ollama", "custom"].includes(settings.answerProvider)) {
@@ -536,12 +710,13 @@ export async function startServer({
             "Choose a supported answer provider in Settings.",
           );
         }
-        const messages = answerMessages({
+        const messages = await documents.exclusive(() => answerMessages({
           settings,
           session: snapshot,
           question,
           skills: documents.skills(sessionId),
-        });
+          referenceContext: documents.referenceContext(sessionId),
+        }));
         const userMessageId = await store.update((state) => {
           const session = store.session(sessionId, state);
           if (
@@ -595,10 +770,11 @@ export async function startServer({
             settings,
             messages,
             signal: controller.signal,
-            createClient: () => createClient(store),
+            createClient: makeClient,
             client,
             agentRuntime,
             sessionId,
+            requestId: operationId,
             question,
           })) {
             if (controller.signal.aborted)
@@ -621,6 +797,7 @@ export async function startServer({
               }
             }
             await sendEvent(res, event);
+            logs.record("responses", { event: "answer.event", sessionId, requestId: operationId, httpId: req.logId, data: event });
           }
           if (controller.signal.aborted)
             throw new HttpError(499, "The answer request was cancelled.");
@@ -642,14 +819,21 @@ export async function startServer({
             });
           });
           await sendEvent(res, { type: "done", message });
+          await logs.record("responses", { event: "answer.saved", sessionId, requestId: operationId, httpId: req.logId, message });
         } catch (error) {
-          const safe = modelError(error);
+          const safe =
+            settings.answerProvider === "deepseek"
+              ? deepseekModelError(error)
+              : modelError(error);
+          await logs.record("responses", { event: "answer.error", sessionId, requestId: operationId, httpId: req.logId, error, text });
           if (!res.destroyed && !res.writableEnded)
             await sendEvent(res, { type: "error", error: safe.message });
         }
         if (!res.destroyed) res.end();
       } finally {
         answering.delete(sessionId);
+        activeTasks.delete(done);
+        finishTask();
       }
     }),
   );
@@ -664,6 +848,7 @@ export async function startServer({
     res.status(404).json({ error: "Resource not found." }),
   );
   app.use((error, req, res, _next) => {
+    logs.record("events", { event: "http.error", httpId: req.logId, method: req.method, path: req.path, error });
     void cleanupUpload(req);
     if (res.headersSent) {
       if (!res.destroyed && !res.writableEnded)
@@ -682,7 +867,7 @@ export async function startServer({
     if (error.type === "entity.too.large")
       return res
         .status(413)
-        .json({ error: "The JSON request body exceeds 128 KB." });
+        .json({ error: req.screenFrame ? "Screen images must not exceed 6 MiB decoded (8 MiB base64)." : "The JSON request body exceeds 128 KB." });
     if (error.type === "entity.parse.failed")
       return res
         .status(400)
@@ -694,6 +879,13 @@ export async function startServer({
             500,
             "The local request failed. Check available disk space and data-directory permissions, then try again.",
           );
+    logs.record("events", {
+      event: "request.error",
+      method: req.method,
+      path: req.path,
+      status: safe.status,
+      message: safe.message,
+    });
     res.status(safe.status).json({ error: safe.message });
   });
   const server = createServer(app);
@@ -734,19 +926,37 @@ export async function startServer({
     );
   });
   streams.on("connection", (client, req) => {
+    const streamId = randomUUID();
+    const sessionId = store.state.sessions[0]?.id;
+    const context = { streamId, sessionId };
+    let audioBytes = 0;
     const send = (message) => {
+      logs.record("responses", { event: "transcription.client_event", ...context, data: message });
       if (client.readyState === 1) client.send(JSON.stringify(message));
     };
     if (req.transcriptionError) {
+      logs.record("transcript", {
+        event: "transcription.rejected",
+        transport: "openai-realtime",
+        error: req.transcriptionError,
+      });
       send({ type: "error", message: req.transcriptionError });
       client.close(1008, "Transcription rejected.");
       return;
     }
     const settings = { ...store.state.settings };
     let session;
+    const audioArtifact = `${streamId}.pcm`;
+    logs.save(audioArtifact, Buffer.alloc(0));
+    logs.record("transcript", {
+      event: "audio.open", ...context, artifact: `artifacts/${audioArtifact}`,
+      format: { encoding: "pcm_s16le", sampleRate: 24000, channels: 1 },
+    });
     try {
       session = createRealtime({
         apiKey: store.key(),
+        streamId,
+        sessionId,
         model: REALTIME_MODELS.has(settings.transcribeModel)
           ? settings.transcribeModel
           : DEFAULT_TRANSCRIPTION_MODEL,
@@ -774,15 +984,25 @@ export async function startServer({
       if (finished) return;
       finished = true;
       session.close();
+      logs.record("transcript", { event: "audio.closed", ...context, bytes: audioBytes });
     };
     client.on("message", (data, isBinary) => {
-      if (isBinary) return session.append(data);
+      if (isBinary) {
+        logs.save(audioArtifact, data, { append: true });
+        logs.record("requests", {
+          event: "audio.frame", ...context, artifact: `artifacts/${audioArtifact}`,
+          offset: audioBytes, bytes: data.byteLength,
+        });
+        audioBytes += data.byteLength;
+        return session.append(data);
+      }
       let message;
       try {
         message = JSON.parse(data.toString());
       } catch {
         return client.close(1008, "Send JSON control messages.");
       }
+      logs.record("requests", { event: "transcription.client_control", ...context, audioBytes, data: message });
       if (message?.type === "commit")
         session.commit(Number.isInteger(message.seq) ? message.seq : null);
       else if (message?.type === "stop") client.close(1000, "Client stopped.");
@@ -794,11 +1014,15 @@ export async function startServer({
   server.headersTimeout = 30000;
   let shutdownPromise;
   const shutdown = () => shutdownPromise ||= (async () => {
+    logs.record("events", { event: "server.stop" });
     for (const controller of [...answering.values(), ...transcriptions]) controller.abort();
     for (const client of streams.clients) client.close(1001, "The server is closing.");
     streams.close();
     subscription.close();
-    await agentRuntime.close();
+    await Promise.all([agentRuntime.close(), screenRuntime.close()]);
+    await Promise.allSettled([...activeTasks]);
+    await logs.record("events", { event: "state.at_shutdown", state: store.publicState() });
+    await logs.flush();
   })();
   server.on("close", () => { void shutdown().catch(() => console.error("The answer agent could not close its saved session.")); });
   await new Promise((resolveListen, reject) => {
@@ -808,7 +1032,21 @@ export async function startServer({
       resolveListen();
     });
   });
-  return { server, shutdown, url: `http://127.0.0.1:${server.address().port}` };
+  const url = `http://127.0.0.1:${server.address().port}`;
+  await logs.record("events", {
+    event: "server.start",
+    url,
+    logDirectory: logs.directory,
+    dataDirectory: store.directory,
+    sessionId: store.state.sessions[0]?.id,
+    provider: store.state.settings.answerProvider,
+    model:
+      store.state.settings.answerProvider === "deepseek"
+        ? store.state.settings.deepseekModel
+        : store.state.settings.subscriptionModel,
+    documents: store.state.documents.length,
+  });
+  return { server, shutdown, url };
 }
 
 if (

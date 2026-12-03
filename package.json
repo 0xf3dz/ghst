@@ -16,6 +16,8 @@
     "test": "node --test lib/*.test.js"
   },
   "dependencies": {
+    "@lezer/python": "^1.1.19",
+    "@runno/sandbox": "^0.10.3",
     "express": "^5.1.0",
     "multer": "^2.0.2",
     "openai": "^6.0.0",
